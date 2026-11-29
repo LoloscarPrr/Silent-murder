@@ -12,3 +12,6 @@ Base CI validada: 0.7.2, commit 4a8b3781d0c739874ca856f2edde1e069a25bd76, run 45
 - APK solo tras aprobar todas las suites. Paquete y ARM64 conservados; certificado y hash registrados.
 - No confundir evento sintético ni headless con prueba Android real. La instalación sobre APK previa, rendimiento sostenido, cámara, calidad artística y controles físicos siguen pendientes.
 - main y rama artística permanecen intactas. No fusionar ni iniciar refactor de jugabilidad hasta verificar el nuevo run.
+
+## Resultado
+CI aprobada: run 45997592778, commit 8c94ffa7e026c4621d6516c2b0ae27478759f5d8. 13 suites y exportación Android 0.7.3 exitosas. QA física y actualización sobre instalación anterior siguen pendientes.

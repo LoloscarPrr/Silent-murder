@@ -1,6 +1,6 @@
 extends CharacterBody3D
-## Silent Killer v0.5.2 — firearms, contextual melee and stealth takedowns,
-## articulated locomotion and obstacle-aware over-shoulder camera.
+## Player facade: movement, camera, animation, combat and mission signals.
+## Camera/locomotion implementation lives in independent modules (phase 03.1).
 
 signal status_changed(status: String)
 signal ammo_changed(magazine: int, reserve: int)
@@ -13,15 +13,18 @@ const VISUAL_SCRIPT = preload("res://scripts/cuervo_real_visual.gd")
 const LEGACY_VISUAL_SCRIPT = preload("res://scripts/operative_visual.gd")
 const WEAPON_SCRIPT = preload("res://scripts/weapon_controller.gd")
 const MELEE_SCRIPT = preload("res://scripts/melee_controller.gd")
-const WALK_SPEED := 3.75
-const SPRINT_SPEED := 6.2
-const CROUCH_SPEED := 1.85
-const AIM_SPEED := 2.65
-const ACCELERATION := 20.0
-const DECELERATION := 26.0
-const TURN_SMOOTH := 13.0
-const TOUCH_SENSITIVITY := .0030
-const MOUSE_SENSITIVITY := .0025
+const LOCOMOTION = preload("res://scripts/player_locomotion.gd")
+const CAMERA_RIG = preload("res://scripts/player_camera_rig.gd")
+# Preserve existing controller constants during incremental migration.
+const WALK_SPEED := LOCOMOTION.WALK_SPEED
+const SPRINT_SPEED := LOCOMOTION.SPRINT_SPEED
+const CROUCH_SPEED := LOCOMOTION.CROUCH_SPEED
+const AIM_SPEED := LOCOMOTION.AIM_SPEED
+const ACCELERATION := LOCOMOTION.ACCELERATION
+const DECELERATION := LOCOMOTION.DECELERATION
+const TURN_SMOOTH := CAMERA_RIG.TURN_SMOOTH
+const TOUCH_SENSITIVITY := CAMERA_RIG.TOUCH_SENSITIVITY
+const MOUSE_SENSITIVITY := CAMERA_RIG.MOUSE_SENSITIVITY
 const MAX_HEALTH := 100
 const STANDING_HEIGHT := 1.8
 const CROUCHED_HEIGHT := 1.20
@@ -37,6 +40,8 @@ var is_aiming := false
 var _desired_yaw := 0.0
 var _desired_pitch := -0.09
 var _current_pitch := -0.09
+var _camera_controller = CAMERA_RIG.new()
+# Compatibility aliases for weapon controller and existing regression tests.
 var _camera: Camera3D
 var _rig: Node3D
 var _collider: CollisionShape3D
@@ -81,37 +86,13 @@ func _physics_process(delta: float) -> void:
   velocity = Vector3.ZERO
   return
  _damage_grace = maxf(0.0,_damage_grace-delta)
- rotation.y = lerp_angle(rotation.y,_desired_yaw,minf(1.0,TURN_SMOOTH*delta))
- _current_pitch = lerpf(_current_pitch,_desired_pitch,minf(1.0,10.0*delta))
- _rig.rotation.x = _current_pitch
+ _current_pitch = _camera_controller.update_rotation(self,_desired_yaw,_current_pitch,_desired_pitch,delta)
 
  var keys := Input.get_vector("ui_left","ui_right","ui_up","ui_down")
- var axis := move_input if move_input.length() > .08 else keys
- axis = axis.limit_length(1.0)
- if absf(axis.x) < .045:
-  axis.x = 0.0
- if absf(axis.y) < .045:
-  axis.y = 0.0
- var running := is_sprinting and not is_crouching and not is_aiming
- var speed := WALK_SPEED
- if is_crouching:
-  speed = CROUCH_SPEED
- elif is_aiming:
-  speed = AIM_SPEED
- elif running:
-  speed = SPRINT_SPEED
- var input_direction := Vector3(axis.x,0.0,axis.y)
- var direction := global_transform.basis * input_direction
- var target := Vector2(direction.x,direction.z) * speed
- var current := Vector2(velocity.x,velocity.z)
- current = current.move_toward(target,(ACCELERATION if axis.length() > .04 else DECELERATION)*delta)
- velocity.x = current.x
- velocity.z = current.y
- if not is_on_floor():
-  velocity.y -= 20.0 * delta
- else:
-  velocity.y = -0.08
- move_and_slide()
+ var axis := LOCOMOTION.resolve_axis(move_input,keys)
+ var running := LOCOMOTION.is_running(is_sprinting,is_crouching,is_aiming)
+ var speed := LOCOMOTION.movement_speed(is_crouching,is_aiming,running)
+ LOCOMOTION.step(self,axis,speed,delta)
 
  _update_crouch_shape(delta)
  var horizontal := Vector2(velocity.x,velocity.z).length()
@@ -119,9 +100,9 @@ func _physics_process(delta: float) -> void:
  _update_camera(delta)
 
 func apply_look(delta_pixels: Vector2,touch: bool = true) -> void:
- var sensitivity := TOUCH_SENSITIVITY if touch else MOUSE_SENSITIVITY
- _desired_yaw -= delta_pixels.x * sensitivity
- _desired_pitch = clampf(_desired_pitch - delta_pixels.y * sensitivity,-.88,.52)
+ var target := CAMERA_RIG.look_target(Vector2(_desired_yaw,_desired_pitch),delta_pixels,touch)
+ _desired_yaw = target.x
+ _desired_pitch = target.y
 
 func toggle_crouch() -> void:
  if is_crouching:
@@ -228,40 +209,11 @@ func _can_stand() -> bool:
  return get_world_3d().direct_space_state.intersect_shape(query,1).is_empty()
 
 func _make_camera() -> void:
- _rig = Node3D.new()
- _rig.name = "ShoulderCameraPivot"
- _rig.position = Vector3(0,1.47,0)
- add_child(_rig)
- _rig.rotation.x = _desired_pitch
- _camera = Camera3D.new()
- _camera.name = "CollisionAwareCamera"
- _camera.position = Vector3(.64,.08,3.00)
- _camera.fov = 66.0
- _camera.near = .06
- _camera.current = true
- _rig.add_child(_camera)
+ _camera_controller.setup(self,_desired_pitch)
+ _rig = _camera_controller.rig
+ _camera = _camera_controller.camera
 
 func _update_camera(delta: float) -> void:
- var pivot_height := (1.04 if is_crouching else 1.47)
- _rig.position.y = lerpf(_rig.position.y,pivot_height,minf(1.0,delta*7.0))
- var target_x := .46 if is_aiming else .66
- var target_distance := 2.15 if is_aiming else 3.08
- var desired_local := Vector3(target_x,.10,target_distance)
- var from := _rig.global_position
- var to := _rig.to_global(desired_local)
- var ray := PhysicsRayQueryParameters3D.create(from,to)
- ray.exclude = [get_rid()]
- ray.collision_mask = collision_mask
- var hit := get_world_3d().direct_space_state.intersect_ray(ray)
- var blocked := not hit.is_empty()
- if blocked:
-  var allowed := maxf(.35,from.distance_to(hit["position"])-.20)
-  desired_local = desired_local.normalized()*allowed
- var response := 16.0 if blocked else 7.5
- _camera.position = _camera.position.lerp(desired_local,minf(1.0,delta*response))
- # When camera collision moves the lens INTO the trenchcoat, hide just
- # the visible GLB temporarily rather than filling the screen with collar.
- # This leaves collision, animation, gun rays, touch aiming untouched.
+ var hide_visual: bool = _camera_controller.update(self,is_crouching,is_aiming,delta)
  if _visual != null and _visual.has_method("set_camera_near"):
-  _visual.call("set_camera_near",blocked and _camera.position.length() < 0.90)
- _camera.fov = lerpf(_camera.fov,51.0 if is_aiming else 66.0,minf(1.0,delta*7.0))
+  _visual.call("set_camera_near",hide_visual)
