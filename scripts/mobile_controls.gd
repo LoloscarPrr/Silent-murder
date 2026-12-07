@@ -1,11 +1,11 @@
 extends CanvasLayer
-## Silent Killer 0.5.3 — stable melee, independent alarm and transient event toast.
-## The HUD buttons are visual only. ScreenTouch.index controls every action:
-## finger 0 may move, finger 1 look, finger 2 sprint, finger 3 aim/crouch.
+## HUD presentation and platform input adapter. Touch ownership and action
+## dispatch are handled by mobile_touch_router (phase 03.2).
 
 const JOYSTICK_SCRIPT = preload("res://scripts/joystick_canvas.gd")
-const JOYSTICK_RADIUS := 78.0
-const DEAD_ZONE := 0.09
+const TOUCH_ROUTER = preload("res://scripts/mobile_touch_router.gd")
+const JOYSTICK_RADIUS := TOUCH_ROUTER.JOYSTICK_RADIUS
+const DEAD_ZONE := TOUCH_ROUTER.DEAD_ZONE
 
 var operative
 var mission_manager
@@ -17,12 +17,23 @@ var _result_title: Label
 var _result_subtitle: Label
 var _result_detail: Label
 var _mission_label: Label
-var _roles: Dictionary = {} # touch index -> "move", "look", "sprint", "aim", "crouch", "info" or "idle"
-var _move_touch := -1
-var _look_touch := -1
-
-var _joystick_center := Vector2.ZERO
-var _joystick_knob := Vector2.ZERO
+var _touch_router = TOUCH_ROUTER.new()
+# Read-only aliases preserve existing diagnostics and regression contracts.
+var _roles: Dictionary:
+ get:
+  return _touch_router.roles
+var _move_touch: int:
+ get:
+  return _touch_router.move_touch
+var _look_touch: int:
+ get:
+  return _touch_router.look_touch
+var _joystick_center: Vector2:
+ get:
+  return _touch_router.joystick_center
+var _joystick_knob: Vector2:
+ get:
+  return _touch_router.joystick_knob
 var _surface: Control
 var _joystick_visual: Control
 var _buttons: Dictionary = {} # action name -> Button used only for drawing
@@ -178,9 +189,7 @@ func _layout() -> void:
    button.position = Vector2(view.x*at.x-width*.5,view.y*at.y-height*.5)
   button.size = Vector2(width,height)
   button.add_theme_font_size_override("font_size",int(17.0*_scale))
- if _move_touch == -1:
-  _joystick_center = Vector2(view.x*.13,view.y*.76)
-  _joystick_knob = _joystick_center
+ _touch_router.set_idle_origin(view)
  _redraw()
 
 func _process(delta: float) -> void:
@@ -214,79 +223,33 @@ func _press(index: int, at: Vector2) -> void:
   if _find_button(at) == "restart":
    get_tree().reload_current_scene()
   return
- if _roles.has(index):
+ if _touch_router.role_for(index) != "":
   _release(index)
- # Buttons take precedence over the look area, but only within their actual rects.
- var action := _find_button(at)
- if action != "":
-  _roles[index] = action
+ var hit := _find_button(at)
+ var action: String = _touch_router.claim(index,at,hit,get_viewport().get_visible_rect().size)
+ if hit != "":
   _refresh_button(action)
-  match action:
-   "sprint":
-    operative.is_sprinting = true
-   "fire":
-    operative.set_fire_held(true)
-   "reload":
-    operative.reload_weapon()
-   "interact":
-    if mission_manager != null:
-     mission_manager.interact()
-   "melee":
-    operative.perform_melee()
-   "crouch":
-    operative.toggle_crouch()
-    operative.is_sprinting = _action_held("sprint")
-   "aim":
-    operative.toggle_aim()
-    operative.is_sprinting = _action_held("sprint")
-   "info":
-    _set_status("Dedo izquierdo: mover  |  derecho: mirar  |  otro: correr")
-  return
-
- var size := get_viewport().get_visible_rect().size
- if _move_touch == -1 and at.x < size.x*.39 and at.y > size.y*.35:
-  _roles[index] = "move"
-  _move_touch = index
-  _joystick_center = at
+  var message: String = _touch_router.dispatch_press(action,operative,mission_manager)
+  if message != "":
+   _set_status(message)
+ elif action == "move":
   _update_move(at)
- elif _look_touch == -1 and at.x >= size.x*.39:
-  _roles[index] = "look"
-  _look_touch = index
- else:
-  # Ignore additional contacts until released. Never steal an existing finger.
-  _roles[index] = "idle"
 
 func _drag(index: int, at: Vector2, delta: Vector2) -> void:
- if not _roles.has(index):
-  return
- var action: String = _roles[index]
+ var action: String = _touch_router.role_for(index)
  if action == "move" and index == _move_touch:
   _update_move(at)
  elif action == "look" and index == _look_touch:
   operative.apply_look(delta)
- # A button finger stays bound to its button even if it slides outside.
 
 func _release(index: int) -> void:
- if not _roles.has(index):
+ var action: String = _touch_router.release(index)
+ if action == "":
   return
- var action: String = _roles[index]
- _roles.erase(index)
- match action:
-  "move":
-   if index == _move_touch:
-    _move_touch = -1
-    operative.move_input = Vector2.ZERO
-    _joystick_center = Vector2(_surface.size.x*.13,_surface.size.y*.76)
-    _joystick_knob = _joystick_center
-    _redraw()
-  "look":
-   if index == _look_touch:
-    _look_touch = -1
-  "sprint":
-   # Another finger could still be holding sprint.
-   operative.is_sprinting = _action_held("sprint")
-  "fire":
-   operative.set_fire_held(_action_held("fire"))
+ _touch_router.dispatch_release(action,operative)
+ if action == "move":
+  _touch_router.set_idle_origin(_surface.size)
+  _redraw()
  if _buttons.has(action):
   _refresh_button(action)
 
@@ -299,10 +262,7 @@ func _find_button(at: Vector2) -> String:
  return ""
 
 func _action_held(action: String) -> bool:
- for index in _roles:
-  if _roles[index] == action:
-   return true
- return false
+ return _touch_router.action_held(action)
 
 func _refresh_button(action: String) -> void:
  var button: Button = _buttons[action]
@@ -315,13 +275,7 @@ func _refresh_button(action: String) -> void:
   button.modulate = Color(1.0,.84,.59) if _action_held(action) else Color(1.0,1.0,1.0)
 
 func _update_move(at: Vector2) -> void:
- var radius := JOYSTICK_RADIUS * _scale
- var offset := (at-_joystick_center).limit_length(radius)
- _joystick_knob = _joystick_center + offset
- var axis := offset / radius
- if axis.length() < DEAD_ZONE:
-  axis = Vector2.ZERO
- operative.move_input = axis
+ operative.move_input = _touch_router.move_axis(at,_scale)
  _redraw()
 
 func _on_ammo_changed(magazine: int, reserve: int) -> void:
@@ -451,13 +405,8 @@ func _redraw() -> void:
   _joystick_visual.queue_redraw()
 
 func _reset_touches() -> void:
- _roles.clear()
- _move_touch = -1
- _look_touch = -1
- if operative != null:
-  operative.move_input = Vector2.ZERO
-  operative.is_sprinting = false
-  operative.set_fire_held(false)
+ _touch_router.reset(_surface.size if _surface != null else Vector2.ZERO)
+ _touch_router.clear_player(operative)
  _layout()
  for action in _buttons:
   _refresh_button(action)
